@@ -292,7 +292,9 @@ if (!esm.isSupported) {
       const source = `
         const { parentPort, workerData } = require('node:worker_threads');
         const userid = require(workerData.cjsPath);
-        for (let i = 0; i < 200; i++) userid.gids(workerData.name);
+        // Each lookup starts another, so the worker can't run out of work and exit before it is terminated
+        const lookUp = () => userid.gids(workerData.name).then(lookUp);
+        for (let i = 0; i < 200; i++) lookUp();
         parentPort.postMessage('queued');
       `;
 

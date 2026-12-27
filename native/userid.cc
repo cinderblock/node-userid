@@ -20,10 +20,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -275,6 +277,27 @@ auto idArg(const CallbackInfo &info) -> std::uint32_t {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Bindings
+//
+// Only `LookupTask` and `Prepare` are templates, so each lookup adds little code, and the compiler still checks its
+// types. Everything else handles a `Task`, and exists once.
+
+// One call of a lookup: its argument, and then its result
+class Task {
+public:
+  Task() = default;
+  Task(const Task &) = delete;
+  Task(Task &&) = delete;
+  auto operator=(const Task &) -> Task & = delete;
+  auto operator=(Task &&) -> Task & = delete;
+  virtual ~Task() = default;
+
+  // Any thread
+  virtual void Run() = 0;
+  // Why it failed, or nullptr if it didn't
+  [[nodiscard]] virtual auto Failed() const -> const Failure * = 0;
+  // Main thread, and only if it didn't fail
+  [[nodiscard]] virtual auto Value(Napi::Env env) const -> Napi::Value = 0;
+};
 
 // Splits a lookup's type `Result<Value> (*)(const Input &)`
 template <typename Fn> struct Signature;
@@ -283,40 +306,75 @@ template <typename T, typename Input> struct Signature<Result<T> (*)(const Input
   using Argument = Input;
 };
 
-// Synchronous: look up now, on the calling thread
-template <auto Lookup, auto Arg> auto Sync(const CallbackInfo &info) -> Napi::Value {
-  const auto env = info.Env();
-  const auto result = Lookup(Arg(info));
-
-  if (const auto *failure = std::get_if<Failure>(&result)) {
-    throw toError(env, *failure);
-  }
-  return toValue(env, std::get<0>(result));
-}
-
-// Runs one lookup on the libuv thread pool, then settles a promise with its result on the main thread.
-// AsyncWorker deletes itself once it has called `OnOK` or `OnError`.
-template <auto Lookup> class LookupWorker final : public Napi::AsyncWorker {
+template <auto Lookup> class LookupTask final : public Task {
   using Types = Signature<decltype(Lookup)>;
 
 public:
-  LookupWorker(Napi::Env env, const char *resourceName, typename Types::Argument argument)
-      : Napi::AsyncWorker(env, resourceName), deferred(Napi::Promise::Deferred::New(env)),
-        argument(std::move(argument)), result(Failure{}) {}
+  explicit LookupTask(typename Types::Argument argument) : argument(std::move(argument)), result(Failure{}) {}
+
+  void Run() override { result = Lookup(argument); }
+  [[nodiscard]] auto Failed() const -> const Failure * override { return std::get_if<Failure>(&result); }
+  [[nodiscard]] auto Value(Napi::Env env) const -> Napi::Value override { return toValue(env, std::get<0>(result)); }
+
+private:
+  typename Types::Argument argument;
+  Result<typename Types::Value> result;
+};
+
+// Validate the argument (a bad one throws) and prepare the lookup
+template <auto Lookup, auto Arg> auto Prepare(const CallbackInfo &info) -> std::unique_ptr<Task> {
+  static_assert(std::is_same_v<decltype(Arg(info)), typename Signature<decltype(Lookup)>::Argument>,
+                "The argument's type must be the one that the lookup takes");
+  return std::make_unique<LookupTask<Lookup>>(Arg(info));
+}
+
+// What JavaScript sees of one lookup
+struct Binding {
+  std::unique_ptr<Task> (*prepare)(const CallbackInfo &);
+  const char *name;
+  const char *asyncName;
+  // Of the async function, for async_hooks
+  const char *resourceName;
+};
+
+constexpr std::array<Binding, 5> Bindings{{
+    {Prepare<findUser, stringArg>, "ids", "idsAsync", "userid:ids"},
+    {Prepare<findGroupId, stringArg>, "gid", "gidAsync", "userid:gid"},
+    {Prepare<findGroups, stringArg>, "gids", "gidsAsync", "userid:gids"},
+    {Prepare<findUserName, idArg>, "username", "usernameAsync", "userid:username"},
+    {Prepare<findGroupName, idArg>, "groupname", "groupnameAsync", "userid:groupname"},
+}};
+
+// Synchronous: look up now, on the calling thread
+auto Sync(const CallbackInfo &info) -> Napi::Value {
+  const auto task = static_cast<const Binding *>(info.Data())->prepare(info);
+  task->Run();
+
+  if (const auto *failure = task->Failed()) {
+    throw toError(info.Env(), *failure);
+  }
+  return task->Value(info.Env());
+}
+
+// Runs one task on the libuv thread pool, then settles a promise with its result on the main thread.
+// AsyncWorker deletes itself once it has called `OnOK` or `OnError`.
+class TaskWorker final : public Napi::AsyncWorker {
+public:
+  TaskWorker(Napi::Env env, const char *resourceName, std::unique_ptr<Task> task)
+      : Napi::AsyncWorker(env, resourceName), deferred(Napi::Promise::Deferred::New(env)), task(std::move(task)) {}
 
   [[nodiscard]] auto Promise() const -> Napi::Promise { return deferred.Promise(); }
 
 protected:
   // Thread pool. A `std::exception` thrown here (`bad_alloc`, say) leads to `OnError` instead of `OnOK`.
-  void Execute() override { result = Lookup(argument); }
+  void Execute() override { task->Run(); }
 
   // Main thread
   void OnOK() override {
-    const auto env = Env();
-    if (const auto *failure = std::get_if<Failure>(&result)) {
-      deferred.Reject(toError(env, *failure).Value());
+    if (const auto *failure = task->Failed()) {
+      deferred.Reject(toError(Env(), *failure).Value());
     } else {
-      deferred.Resolve(toValue(env, std::get<0>(result)));
+      deferred.Resolve(task->Value(Env()));
     }
   }
 
@@ -325,42 +383,27 @@ protected:
 
 private:
   Napi::Promise::Deferred deferred;
-  typename Types::Argument argument;
-  Result<typename Types::Value> result;
-};
-
-// The async-hooks resource name of each async function, e.g. `userid:ids`. Passed as the function's `data`.
-struct AsyncName {
-  std::string resource;
+  std::unique_ptr<Task> task;
 };
 
 // Asynchronous: validate now (a bad argument throws, exactly like the sync version), look up on the thread pool
-template <auto Lookup, auto Arg> auto Async(const CallbackInfo &info) -> Napi::Value {
-  const auto &name = *static_cast<const AsyncName *>(info.Data());
+auto Async(const CallbackInfo &info) -> Napi::Value {
+  const auto &binding = *static_cast<const Binding *>(info.Data());
 
-  auto *worker = new LookupWorker<Lookup>(info.Env(), name.resource.c_str(), Arg(info));
+  auto *worker = new TaskWorker(info.Env(), binding.resourceName, binding.prepare(info));
   auto promise = worker->Promise();
   worker->Queue();
   return promise;
 }
 
-// Export `name` (sync) and `nameAsync` (returns a promise)
-template <auto Lookup, auto Arg> void Export(Napi::Env env, Napi::Object exports, const std::string &name) {
-  exports[name] = Napi::Function::New(env, Sync<Lookup, Arg>, name);
-
-  // Lives as long as the function that uses it
-  auto *data = new AsyncName{"userid:" + name};
-  auto async = Napi::Function::New(env, Async<Lookup, Arg>, name + "Async", data);
-  async.AddFinalizer([](Napi::Env /*env*/, AsyncName *finalized) { delete finalized; }, data);
-  exports[name + "Async"] = async;
-}
-
+// Export each lookup as `name` (sync) and `nameAsync` (returns a promise)
 auto Init(Napi::Env env, Napi::Object exports) -> Napi::Object {
-  Export<findUser, stringArg>(env, exports, "ids");
-  Export<findGroupId, stringArg>(env, exports, "gid");
-  Export<findGroups, stringArg>(env, exports, "gids");
-  Export<findUserName, idArg>(env, exports, "username");
-  Export<findGroupName, idArg>(env, exports, "groupname");
+  for (const auto &binding : Bindings) {
+    // Node-API takes the data as a plain `void *`, and only hands it back
+    auto *data = const_cast<Binding *>(&binding);
+    exports[binding.name] = Napi::Function::New(env, Sync, binding.name, data);
+    exports[binding.asyncName] = Napi::Function::New(env, Async, binding.asyncName, data);
+  }
   return exports;
 }
 
